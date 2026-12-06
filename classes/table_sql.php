@@ -876,8 +876,9 @@ class table_sql extends moodle_table_sql {
             'customdata' => $customdata,
             'target' => $target,
             'class' => $class,
-            // Optionale Bestätigungs-Meldung, die in App.tsx vor dem onClick als window.confirm()
-            // gezeigt wird. Platzhalter {spaltenname} werden client-seitig aus row.original ersetzt.
+            // Optionale Bestätigungs-Meldung, die in App.tsx vor dem onClick gezeigt wird. Sie ist HTML
+            // (z.B. "<strong>{name}</strong> löschen?"), Platzhalter {spaltenname} werden mit den escapten
+            // Werten aus row.original ersetzt.
             'confirm_message' => $confirm_message,
         ];
     }
@@ -1984,8 +1985,14 @@ class table_sql extends moodle_table_sql {
         $this->setup();
         list($sql, $params) = $this->get_sql_and_params();
 
-        $sql = "SELECT * FROM ($sql) AS row_select WHERE id = ?";
-        $params[] = $id;
+        // The query of the table may use named parameters, the types must not be mixed.
+        if ($params && !array_is_list($params)) {
+            $sql = "SELECT * FROM ($sql) AS row_select WHERE id = :table_sql_row_id";
+            $params['table_sql_row_id'] = $id;
+        } else {
+            $sql = "SELECT * FROM ($sql) AS row_select WHERE id = ?";
+            $params[] = $id;
+        }
 
         $row = $DB->get_record_sql($sql, $params);
 
@@ -2019,7 +2026,8 @@ class table_sql extends moodle_table_sql {
 
         if ($message && $row = $this->get_row(required_param('id', PARAM_INT))) {
             // Platzhalter {spaltenname} wie clientseitig (App.tsx) aus der Zeile ersetzen.
-            $message = preg_replace_callback('!\{(\w+)\}!', fn($m) => $row->{$m[1]} ?? '', $message);
+            // The message is HTML, the values are escaped.
+            $message = preg_replace_callback('!\{(\w+)\}!', fn($m) => s(strip_tags($row->{$m[1]} ?? '')), $message);
         } else {
             $message = get_string('areyousure');
         }

@@ -52,6 +52,63 @@ function hasScrollbar(div) {
   return div.scrollWidth > div.clientWidth;
 }
 
+function escapeHtml(text: string) {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+/**
+ * Values of the row can be formatted HTML. DOMParser doesn't execute anything, unlike innerHTML.
+ */
+function htmlToText(html: string) {
+  return new DOMParser().parseFromString(html, 'text/html').body.textContent || '';
+}
+
+/**
+ * The confirm_message is HTML, e.g. "Delete <strong>{name}</strong>?". The placeholders {spaltenname} are replaced
+ * with the escaped values of the row. The browser dialog shows it as text.
+ */
+function formatConfirmMessage(message: string, row: any, asHtml = false) {
+  const html = (message || '').replace(/\{(\w+)\}/g, (_, key) => escapeHtml(htmlToText(String(row[key] ?? ''))));
+  return asHtml ? html : htmlToText(html);
+}
+
+/**
+ * Asks before deleting, resolves with true if the user confirmed.
+ * Moodle shows its delete dialog. The TYPO3 integration only imitates M.util.get_string() and has no requirejs and no
+ * Moodle modules, there the browser asks.
+ */
+function confirmDelete(message: string, row: any): Promise<boolean> {
+  const w = window as any;
+  const browserConfirm = (text: string) => window.confirm(text || 'Eintrag wirklich löschen?');
+  if (!w.M?.util || typeof w.require !== 'function') {
+    return Promise.resolve(browserConfirm(formatConfirmMessage(message, row)));
+  }
+
+  return new Promise((resolve) => {
+    w.require(
+      ['core/notification', 'core/str'],
+      (Notification, Str) => {
+        // Only real Moodle has the strings of the plugin.
+        message = message || w.M.util.get_string('confirmdeleterecord', 'local_table_sql');
+        if (typeof Notification?.deleteCancelPromise !== 'function') {
+          // Older Moodle versions don't have the delete dialog.
+          resolve(browserConfirm(formatConfirmMessage(message, row)));
+          return;
+        }
+        const html = `<p>${formatConfirmMessage(message, row, true)}</p>`;
+        Notification.deleteCancelPromise(Str.get_string('confirm', 'core'), html, Str.get_string('delete', 'core')).then(
+          () => resolve(true),
+          () => resolve(false)
+        );
+      },
+      // requirejs exists, but not the Moodle modules.
+      () => resolve(browserConfirm(formatConfirmMessage(message, row)))
+    );
+  });
+}
+
 function HtmlHighlight({ content, highlight }) {
   const divRef = useRef(null as any);
 
@@ -917,14 +974,14 @@ const App = (props) => {
       }
 
       if (action.type == 'delete' && !action.onclick) {
-        // fallback message if no onclick is set
-        // this is actually not used anywhere for now
+        // Without onclick the table asks itself, with the confirm_message if set.
         return {
           href: '', // no link for delete links
-          onClick: (e) => {
+          onClick: async (e) => {
             e.preventDefault();
+            closeMenu?.();
 
-            if (window.confirm('Eintrag wirklich löschen?')) {
+            if (await confirmDelete(action.confirm_message, row.original)) {
               document.location.href = url + '&confirm=1';
             }
           },
@@ -938,7 +995,7 @@ const App = (props) => {
         if (!action.confirm_message) {
           return true;
         }
-        const msg = action.confirm_message.replace(/\{(\w+)\}/g, (_, key) => row.original[key] ?? '');
+        const msg = formatConfirmMessage(action.confirm_message, row.original);
         if (!window.confirm(msg)) {
           e.preventDefault();
           closeMenu?.();
