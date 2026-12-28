@@ -239,6 +239,9 @@ class table_sql extends moodle_table_sql {
         ?string $format = null,
         ?bool $sensitive = null,
         int|string|null $wrap = null,
+        // HTML shown in cells without a value, e.g. '-'. Downloads without HTML keep the empty cell.
+        // Time columns show '-' by default, empty_value: '' keeps them empty.
+        ?string $empty_value = null,
     ): void {
         if (!isset($this->columns[$column])) {
             throw new \moodle_exception("column $column not found");
@@ -293,6 +296,10 @@ class table_sql extends moodle_table_sql {
 
         if ($sensitive !== null) {
             $this->column_options[$column]['sensitive'] = $sensitive;
+        }
+
+        if ($empty_value !== null) {
+            $this->column_options[$column]['empty_value'] = $empty_value;
         }
 
         if ($wrap) {
@@ -1084,7 +1091,18 @@ class table_sql extends moodle_table_sql {
         }
     }
 
+    /**
+     * Formats plain text (not HTML, but \n for line breaks) as content of a cell, with $link the whole cell becomes a link.
+     */
     protected function format_col_content(string $content, string|\moodle_url|null $link = null, string $target = '') {
+        if ($this->is_downloading() && !$this->export_class_instance()->supports_html()) {
+            // e.g. csv: only the text, without the link
+            return $content;
+        }
+
+        // always escape content, only line breaks become HTML
+        $content = nl2br(s($content));
+
         if ($link) {
             if ($this->is_xhr) {
                 return [
@@ -1093,7 +1111,9 @@ class table_sql extends moodle_table_sql {
                     'target' => $target,
                 ];
             } else {
-                return '<a href="' . s($link) . '">' . s($content) . '</a>';
+                // moodle_url::out() escapes the url itself, s() on it would turn &amp; into &amp;amp;
+                $href = $link instanceof \moodle_url ? $link->out() : s($link);
+                return '<a href="' . $href . '">' . $content . '</a>';
             }
         } else {
             return $content;
@@ -1132,15 +1152,31 @@ class table_sql extends moodle_table_sql {
         // for columns with select_options, show label text instead of raw value
         if ($this->column_options[$column]['select_options'] ?? null) {
             $labels = $this->get_select_option_labels($column);
-            return s($labels[$value] ?? $value);
+            return $this->s($labels[$value] ?? $value);
         }
 
-        if (empty($this->column_options[$column]['internal']) && (!$this->is_downloading() || $this->export_class_instance()->supports_html())) {
-            // escape content if not downloading
-            return s($value);
-        } else {
+        if (!empty($this->column_options[$column]['internal'])) {
+            // The client doesn't display internal columns, they are only data for javascript (e.g. the row in onclick callbacks),
+            // which needs the original value.
             return $value;
         }
+
+        return $this->s($value);
+    }
+
+    /**
+     * Like the global s(), but downloads without HTML (e.g. csv) get the value unchanged.
+     * Has to be used for plain text in own col_...() methods, because only other_cols() and format_col_content() escape by themselves.
+     *
+     * Only for text, so it always returns a string like the global s(). Nullable, because db fields can be null.
+     * Other scalars like ints still work, because php converts them to a string, as long as the calling file doesn't use strict_types.
+     */
+    protected function s(?string $value): string {
+        if ($this->is_downloading() && !$this->export_class_instance()->supports_html()) {
+            return $value ?? '';
+        }
+
+        return s($value);
     }
 
     protected function format_timestamp($timestamp, ?string $format = null): string {
@@ -1306,6 +1342,11 @@ class table_sql extends moodle_table_sql {
         // only export columns currently visible in the frontend (column toggle)
         // this is only used for the download, the normal table output (xhr list) always contains all columns
         $hiddencolumns = array_filter(explode(',', optional_param('hiddencolumns', '', PARAM_RAW)));
+        if ($this->is_downloading()) {
+            // internal columns are only data for javascript, the client never displays them
+            $internalcolumns = array_filter($this->column_options, fn($options) => !empty($options['internal']));
+            $hiddencolumns = array_merge($hiddencolumns, array_keys($internalcolumns));
+        }
         if ($hiddencolumns) {
             $newcolumns = $this->columns;
             $newheaders = $this->headers;
@@ -1323,6 +1364,32 @@ class table_sql extends moodle_table_sql {
             }
         }
         parent::out($this->pagesize, null, '');
+    }
+
+    public function format_row($row) {
+        $formattedrow = parent::format_row($row);
+
+        if ($this->is_downloading() && !$this->export_class_instance()->supports_html()) {
+            return $formattedrow;
+        }
+
+        foreach ($formattedrow as $column => $value) {
+            // '0' is a value, only '' and null are empty.
+            if ($value === '' || $value === null) {
+                $options = $this->column_options[$column] ?? [];
+                if (isset($options['empty_value'])) {
+                    $formattedrow[$column] = $options['empty_value'];
+                } elseif (
+                    // Time columns (detected like in other_cols()) show '-', internal columns are data for javascript.
+                    (($options['data_type'] ?? '') == static::PARAM_TIMESTAMP || preg_match('!^time!', $column))
+                    && empty($options['internal'])
+                ) {
+                    $formattedrow[$column] = '-';
+                }
+            }
+        }
+
+        return $formattedrow;
     }
 
     /**
